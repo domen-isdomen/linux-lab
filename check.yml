@@ -1,0 +1,13 @@
+name: Check Bash syntax
+
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Перевірка синтаксису
+        run: bash -n count_files.sh
+      - name: Пробний запуск
+        run: bash count_files.sh

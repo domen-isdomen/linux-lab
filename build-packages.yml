@@ -1,0 +1,121 @@
+name: Build Packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Перевірка синтаксису
+        run: |
+          bash -n count_files.sh
+          shellcheck count_files.sh
+      - name: Функціональний тест
+        run: |
+          dir=$(mktemp -d)
+          mkdir "$dir/sub"
+          touch "$dir/a.txt" "$dir/b.conf" "$dir/sub/c.txt"
+          ln -s "$dir/a.txt" "$dir/link"
+          bash count_files.sh "$dir" | grep -x 'Кількість звичайних файлів: 2'
+          bash count_files.sh -r "$dir" | grep -x 'Кількість звичайних файлів: 3'
+          bash count_files.sh -r -e txt "$dir" | grep -x 'Кількість звичайних файлів: 2'
+
+  build-rpm:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        fedora: [44, 45]
+    container: fedora:${{ matrix.fedora }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache dnf
+        uses: actions/cache@v5
+        with:
+          path: /var/cache/libdnf5
+          key: dnf-fedora${{ matrix.fedora }}-${{ hashFiles('.github/workflows/build-packages.yml') }}
+      - name: Install build tools
+        run: dnf install -y --setopt=keepcache=True rpm-build rpmdevtools
+      - name: Setup RPM build environment
+        run: rpmdev-setuptree
+      - name: Prepare sources
+        run: |
+          mkdir -p ~/rpmbuild/SOURCES/count-files-1.0
+          cp count_files.sh ~/rpmbuild/SOURCES/count-files-1.0/
+          cd ~/rpmbuild/SOURCES
+          tar czvf count-files-1.0.tar.gz count-files-1.0
+      - name: Copy spec file
+        run: cp packaging/rpm/count-files.spec ~/rpmbuild/SPECS/
+      - name: Build RPM
+        run: |
+          rpmbuild -ba ~/rpmbuild/SPECS/count-files.spec
+          mkdir -p out
+          cp ~/rpmbuild/RPMS/noarch/*.rpm out/
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rpm-package-fedora${{ matrix.fedora }}
+          path: out/*.rpm
+
+  build-deb:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: ['ubuntu:24.04', 'ubuntu:26.04', 'debian:13']
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache apt
+        uses: actions/cache@v5
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: apt-${{ matrix.image }}-${{ hashFiles('.github/workflows/build-packages.yml') }}
+      - name: Install build tools
+        run: |
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+          apt-get update
+          apt-get -o APT::Keep-Downloaded-Packages=true install -y build-essential debhelper devscripts
+      - name: Prepare build directory
+        run: |
+          mkdir -p build/count-files-1.0
+          cp count_files.sh build/count-files-1.0/
+          cp -r packaging/deb/debian build/count-files-1.0/
+      - name: Build DEB
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          cd build/count-files-1.0
+          dpkg-buildpackage -us -uc -b
+          # унікальна назва файлу для кожного дистрибутива
+          suffix=$(echo "$IMAGE" | tr ':' '-')
+          mv ../count-files_1.0-1_all.deb "../count-files_1.0-1_${suffix}_all.deb"
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deb-package-${{ strategy.job-index }}
+          path: build/*.deb
+
+  release:
+    needs: [build-rpm, build-deb]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
